@@ -30,19 +30,31 @@ const sessionStorageKey = 'llm-gateway-session';
 function readSession(): SessionUser | null {
   try {
     const value = localStorage.getItem(sessionStorageKey);
-    return value ? JSON.parse(value) as SessionUser : null;
+    if (!value) return null;
+    const session = JSON.parse(value) as SessionUser;
+    return session.username && session.token && (session.role === 'admin' || session.role === 'user')
+      ? session
+      : null;
   } catch {
     return null;
   }
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = readSession()?.token;
   const response = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
     ...init,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem(sessionStorageKey);
+    }
     throw new Error(data.error || '请求失败');
   }
   return data as T;
@@ -63,6 +75,7 @@ export const useGatewayStore = create<GatewayState>()((set, get) => ({
       set({ ...data, loading: false, dataLoaded: true });
     } catch (error) {
       set({
+        ...(!readSession() ? { session: null, dataLoaded: false } : {}),
         loading: false,
         loadError: error instanceof Error ? error.message : '无法加载后端数据',
       });
@@ -86,6 +99,7 @@ export const useGatewayStore = create<GatewayState>()((set, get) => ({
     }
   },
   logout: () => {
+    void requestJson('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
     localStorage.removeItem(sessionStorageKey);
     set({
       session: null,

@@ -2,6 +2,7 @@
 
 #include "Domain.h"
 #include <sqlite3.h>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,6 +23,32 @@ private:
             std::string message = error ? error : "sqlite error";
             sqlite3_free(error);
             throw std::runtime_error(message);
+        }
+    }
+
+    void executePrepared(const std::string& sql, const std::function<void(sqlite3_stmt*)>& bind) {
+        sqlite3_stmt* stmt{};
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error(sqlite3_errmsg(db));
+        }
+        bind(stmt);
+        const int result = sqlite3_step(stmt);
+        const std::string error = result == SQLITE_DONE ? "" : sqlite3_errmsg(db);
+        sqlite3_finalize(stmt);
+        if (result != SQLITE_DONE) {
+            throw std::runtime_error(error);
+        }
+    }
+
+    template <typename Work>
+    void transaction(Work work) {
+        exec("BEGIN IMMEDIATE TRANSACTION;");
+        try {
+            work();
+            exec("COMMIT;");
+        } catch (...) {
+            try { exec("ROLLBACK;"); } catch (...) {}
+            throw;
         }
     }
 
@@ -170,138 +197,133 @@ public:
     // 1. 新增调用记录；2. 扣用户余额并更新统计；3. 增加模型调用次数。
     // 使用事务保证这些修改作为一个整体提交，避免出现只更新一半的数据。
     void addRecordAndCharge(const CallRecord& r) {
-        exec("BEGIN TRANSACTION;");
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?);", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, r.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, r.time.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, r.username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, r.modelId.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 5, r.modelName.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 6, r.prompt.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 7, r.answer.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 8, r.inputTokens);
-        sqlite3_bind_int(stmt, 9, r.outputTokens);
-        sqlite3_bind_int(stmt, 10, r.totalTokens);
-        sqlite3_bind_double(stmt, 11, r.cost);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        transaction([&] {
+            executePrepared("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?);", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, r.id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, r.time.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 3, r.username.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 4, r.modelId.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 5, r.modelName.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 6, r.prompt.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 7, r.answer.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(stmt, 8, r.inputTokens);
+                sqlite3_bind_int(stmt, 9, r.outputTokens);
+                sqlite3_bind_int(stmt, 10, r.totalTokens);
+                sqlite3_bind_double(stmt, 11, r.cost);
+            });
 
-        // 同一 SQL 原子更新余额、用户调用次数和累计消费。
-        sqlite3_prepare_v2(db, "UPDATE users SET balance=balance-?, call_count=call_count+1, total_cost=total_cost+? WHERE username=?;", -1, &stmt, nullptr);
-        sqlite3_bind_double(stmt, 1, r.cost);
-        sqlite3_bind_double(stmt, 2, r.cost);
-        sqlite3_bind_text(stmt, 3, r.username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+            executePrepared("UPDATE users SET balance=balance-?, call_count=call_count+1, total_cost=total_cost+? WHERE username=?;", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_double(stmt, 1, r.cost);
+                sqlite3_bind_double(stmt, 2, r.cost);
+                sqlite3_bind_text(stmt, 3, r.username.c_str(), -1, SQLITE_TRANSIENT);
+            });
+            if (sqlite3_changes(db) != 1) throw std::runtime_error("user charge target not found");
 
-        sqlite3_prepare_v2(db, "UPDATE models SET call_count=call_count+1 WHERE id=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, r.modelId.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-        // 三组操作都执行完后统一提交事务。
-        exec("COMMIT;");
+            executePrepared("UPDATE models SET call_count=call_count+1 WHERE id=?;", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, r.modelId.c_str(), -1, SQLITE_TRANSIENT);
+            });
+            if (sqlite3_changes(db) != 1) throw std::runtime_error("model update target not found");
+        });
     }
 
     // 新增模型；新模型默认启用且调用次数从 0 开始。
-    void addModel(const Model& m) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "INSERT INTO models VALUES(?,?,?,?,?,?,?,?,0);", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, m.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, m.name.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, m.provider.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, m.type.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_double(stmt, 5, m.inputPrice);
-        sqlite3_bind_double(stmt, 6, m.outputPrice);
-        sqlite3_bind_text(stmt, 7, "enabled", -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 8, m.priority);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+    bool addModel(const Model& m) {
+        try {
+            executePrepared("INSERT INTO models VALUES(?,?,?,?,?,?,?,?,0);", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, m.id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, m.name.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 3, m.provider.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 4, m.type.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_double(stmt, 5, m.inputPrice);
+                sqlite3_bind_double(stmt, 6, m.outputPrice);
+                sqlite3_bind_text(stmt, 7, "enabled", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(stmt, 8, m.priority);
+            });
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 
     // 修改指定模型的输入和输出 token 单价。
     void updateModelPrice(const std::string& id, double inputPrice, double outputPrice) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "UPDATE models SET input_price=?, output_price=? WHERE id=?;", -1, &stmt, nullptr);
-        sqlite3_bind_double(stmt, 1, inputPrice);
-        sqlite3_bind_double(stmt, 2, outputPrice);
-        sqlite3_bind_text(stmt, 3, id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("UPDATE models SET input_price=?, output_price=? WHERE id=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_double(stmt, 1, inputPrice);
+            sqlite3_bind_double(stmt, 2, outputPrice);
+            sqlite3_bind_text(stmt, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("model price target not found");
     }
 
     // 使用 SQL CASE 在 enabled/disabled 两个状态之间切换。
     void toggleModelStatus(const std::string& id) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "UPDATE models SET status=CASE WHEN status='enabled' THEN 'disabled' ELSE 'enabled' END WHERE id=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("UPDATE models SET status=CASE WHEN status='enabled' THEN 'disabled' ELSE 'enabled' END WHERE id=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("model status target not found");
     }
 
     // 删除模型后清空引用它的用户默认模型，避免留下无效外键式引用。
     void deleteModel(const std::string& id) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "DELETE FROM models WHERE id=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-        sqlite3_prepare_v2(db, "UPDATE users SET default_model_id='' WHERE default_model_id=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        transaction([&] {
+            executePrepared("DELETE FROM models WHERE id=?;", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            });
+            if (sqlite3_changes(db) != 1) throw std::runtime_error("model delete target not found");
+            executePrepared("UPDATE users SET default_model_id='' WHERE default_model_id=?;", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            });
+        });
     }
 
     // 新增用户；用户名是主键，重复时 sqlite3_step 不会返回 SQLITE_DONE。
     bool addUser(const User& u) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "INSERT INTO users VALUES(?,?,?,?,?,0,0);", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, u.username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, u.password.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, u.level.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_double(stmt, 4, u.balance);
-        sqlite3_bind_text(stmt, 5, u.defaultModelId.c_str(), -1, SQLITE_TRANSIENT);
-        bool ok = sqlite3_step(stmt) == SQLITE_DONE;
-        sqlite3_finalize(stmt);
-        return ok;
+        try {
+            executePrepared("INSERT INTO users VALUES(?,?,?,?,?,0,0);", [&](sqlite3_stmt* stmt) {
+                sqlite3_bind_text(stmt, 1, u.username.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, u.password.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 3, u.level.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_double(stmt, 4, u.balance);
+                sqlite3_bind_text(stmt, 5, u.defaultModelId.c_str(), -1, SQLITE_TRANSIENT);
+            });
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 
     // 按用户名删除普通用户。
     void deleteUser(const std::string& username) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "DELETE FROM users WHERE username=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("DELETE FROM users WHERE username=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("user delete target not found");
     }
 
     // 修改用户等级，合法性由 main.cpp 的 API 参数校验负责。
     void updateUserLevel(const std::string& username, const std::string& level) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "UPDATE users SET level=? WHERE username=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, level.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("UPDATE users SET level=? WHERE username=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, level.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("user level target not found");
     }
 
     // 数据库直接执行 balance = balance + amount，确保充值基于最新余额。
     void rechargeUser(const std::string& username, double amount) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "UPDATE users SET balance=balance+? WHERE username=?;", -1, &stmt, nullptr);
-        sqlite3_bind_double(stmt, 1, amount);
-        sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("UPDATE users SET balance=balance+? WHERE username=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_double(stmt, 1, amount);
+            sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("user recharge target not found");
     }
 
     // 更新用户默认模型编号；上层已检查模型存在且处于启用状态。
     void setDefaultModel(const std::string& username, const std::string& modelId) {
-        sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "UPDATE users SET default_model_id=? WHERE username=?;", -1, &stmt, nullptr);
-        sqlite3_bind_text(stmt, 1, modelId.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        executePrepared("UPDATE users SET default_model_id=? WHERE username=?;", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, modelId.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+        });
+        if (sqlite3_changes(db) != 1) throw std::runtime_error("default model target not found");
     }
 };

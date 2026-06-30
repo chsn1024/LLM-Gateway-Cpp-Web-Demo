@@ -9,8 +9,11 @@ frontend/*.log
 # C++ build output and runtime data
 backend/build/
 backend/gateway.db
+backend/*-test.db
 backend/*.log
 backend/deepseek_payload_*.json
+backend/deepseek-payload-*.json
+backend/deepseek-config-*.txt
 
 # Editor and operating-system files
 .idea/

@@ -26,6 +26,7 @@ export interface NormalUser {
 export interface SessionUser {
   username: string;
   role: Role;
+  token: string;
 }
 
 export interface CallRecord {

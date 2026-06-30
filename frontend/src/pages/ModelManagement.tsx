@@ -14,6 +14,7 @@ export default function ModelManagement() {
   const deleteModel = useGatewayStore((state) => state.deleteModel);
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
+  const [notice, setNotice] = useState('');
   const [draft, setDraft] = useState({ name: '', provider: '', type: '文本模型', inputPrice: 0.000001, outputPrice: 0.000002, priority: 80 });
 
   const filtered = useMemo(
@@ -24,14 +25,48 @@ export default function ModelManagement() {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!draft.name.trim() || !draft.provider.trim() || !draft.type.trim() || draft.inputPrice < 0 || draft.outputPrice < 0) return;
-    await addModel({
-      ...draft,
-      name: draft.name.trim(),
-      provider: draft.provider.trim(),
-      type: draft.type.trim(),
-    });
-    setDraft({ name: '', provider: '', type: '文本模型', inputPrice: 0.000001, outputPrice: 0.000002, priority: 80 });
-    setOpen(false);
+    try {
+      await addModel({
+        ...draft,
+        name: draft.name.trim(),
+        provider: draft.provider.trim(),
+        type: draft.type.trim(),
+      });
+      setDraft({ name: '', provider: '', type: '文本模型', inputPrice: 0.000001, outputPrice: 0.000002, priority: 80 });
+      setOpen(false);
+      setNotice('模型添加成功');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '模型添加失败');
+    }
+  };
+
+  const changePrice = async (modelId: string, currentInput: number, currentOutput: number) => {
+    const inputRaw = window.prompt('输入 token 单价', String(currentInput));
+    if (inputRaw === null) return;
+    const outputRaw = window.prompt('输出 token 单价', String(currentOutput));
+    if (outputRaw === null) return;
+    const inputPrice = Number(inputRaw);
+    const outputPrice = Number(outputRaw);
+    if (!Number.isFinite(inputPrice) || !Number.isFinite(outputPrice) || inputPrice < 0 || outputPrice < 0) {
+      setNotice('请输入合法的非负价格');
+      return;
+    }
+    try {
+      await updateModelPrice(modelId, inputPrice, outputPrice);
+      setNotice('模型价格更新成功');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '价格更新失败');
+    }
+  };
+
+  const removeModel = async (modelId: string, name: string) => {
+    if (!window.confirm(`确认删除模型 ${name}？使用它的用户将需要重新选择默认模型。`)) return;
+    try {
+      await deleteModel(modelId);
+      setNotice('模型已删除');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '模型删除失败');
+    }
   };
 
   return (
@@ -48,6 +83,7 @@ export default function ModelManagement() {
       </div>
 
       <section className="panel p-5">
+        {notice && <div className="mb-4 rounded-md border border-cyan-300/25 bg-cyan-400/10 px-3 py-2 text-sm text-cyan-100">{notice}</div>}
         <div className="mb-4 flex items-center gap-3">
           <div className="flex max-w-md flex-1 items-center gap-2 rounded-md border border-white/10 bg-slate-950/60 px-3">
             <Search className="h-4 w-4 text-slate-500" />
@@ -89,14 +125,14 @@ export default function ModelManagement() {
                       <div className="flex justify-end gap-2">
                         <button
                           className="btn-secondary px-3"
-                          onClick={() => updateModelPrice(model.id, Number(prompt('输入 token 单价', String(model.inputPrice)) || model.inputPrice), Number(prompt('输出 token 单价', String(model.outputPrice)) || model.outputPrice))}
+                          onClick={() => void changePrice(model.id, model.inputPrice, model.outputPrice)}
                         >
                           改价
                         </button>
-                        <button className="btn-secondary px-3" onClick={() => toggleModelStatus(model.id)}>
+                        <button className="btn-secondary px-3" onClick={() => void toggleModelStatus(model.id).catch((error) => setNotice(error instanceof Error ? error.message : '状态更新失败'))}>
                           {model.status === 'enabled' ? '停用' : '启用'}
                         </button>
-                        <button className="btn-danger" onClick={() => deleteModel(model.id)}>
+                        <button className="btn-danger" onClick={() => void removeModel(model.id, model.name)}>
                           <Trash2 className="h-4 w-4" />
                         </button>
                       </div>

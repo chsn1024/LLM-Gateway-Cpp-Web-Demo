@@ -1,6 +1,7 @@
 export async function streamDeepSeekAnswer(
   username: string,
   prompt: string,
+  token: string,
   onDelta: (delta: string, fullText: string) => void,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -17,7 +18,7 @@ export async function streamDeepSeekAnswer(
     };
 
     socket.onopen = () => {
-      socket.send(JSON.stringify({ username, prompt }));
+      socket.send(JSON.stringify({ username, prompt, token }));
     };
 
     socket.onmessage = (message) => {

@@ -55,12 +55,12 @@ export default function UserDashboard() {
     }
 
     const currentPrompt = prompt.trim();
-    const isDeepSeek = defaultModel?.name.toLowerCase().includes('deepseek');
+    const isDeepSeek = defaultModel?.name.trim().toLowerCase() === 'deepseek';
 
     if (isDeepSeek) {
       setIsStreaming(true);
       try {
-        const answer = await streamDeepSeekAnswer(user.username, currentPrompt, (_delta, fullText) => {
+        const answer = await streamDeepSeekAnswer(user.username, currentPrompt, session!.token, (_delta, fullText) => {
           setStreamingAnswer(fullText);
         });
         await loadData();
@@ -97,6 +97,31 @@ export default function UserDashboard() {
     }
   };
 
+  const recharge = async () => {
+    const raw = window.prompt('充值金额', '50');
+    if (raw === null) return;
+    const amount = Number(raw);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setMessage('充值金额必须大于 0');
+      return;
+    }
+    try {
+      await rechargeUser(user.username, amount);
+      setMessage(`充值成功：${money(amount, 2)}`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '充值失败');
+    }
+  };
+
+  const chooseModel = async (modelId: string) => {
+    try {
+      await setDefaultModel(user.username, modelId);
+      setMessage('默认模型已更新');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '默认模型更新失败');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
@@ -104,7 +129,7 @@ export default function UserDashboard() {
           <h2 className="text-2xl font-semibold text-slate-50">欢迎您，{user.username}</h2>
           <p className="mt-1 text-sm text-slate-500">{modelHealth} · 当前默认模型：{defaultModel?.name ?? '未设置'}</p>
         </div>
-        <button className="btn-primary" onClick={() => rechargeUser(user.username, Number(promptNumber('充值金额', '50')))}>
+        <button className="btn-primary" onClick={() => void recharge()}>
           <Wallet className="h-4 w-4" />
           模拟充值
         </button>
@@ -128,7 +153,7 @@ export default function UserDashboard() {
                 <button
                   key={model.id}
                   disabled={disabled}
-                  onClick={() => setDefaultModel(user.username, model.id)}
+                  onClick={() => void chooseModel(model.id)}
                   className={`rounded-lg border p-4 text-left transition ${
                     selected ? 'border-cyan-300/50 bg-cyan-300/10' : 'border-white/10 bg-white/[0.035] hover:border-cyan-300/30'
                   } ${disabled ? 'cursor-not-allowed opacity-55' : ''}`}
@@ -206,8 +231,4 @@ export default function UserDashboard() {
       </section>
     </div>
   );
-}
-
-function promptNumber(title: string, defaultValue: string) {
-  return Number(window.prompt(title, defaultValue) || 0);
 }

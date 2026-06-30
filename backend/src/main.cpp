@@ -1,11 +1,20 @@
 #include "Database.h"
 #include <crow.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <filesystem>
+#include <iomanip>
 #include <mutex>
+#include <optional>
+#include <random>
 #include <sstream>
+#include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // main.cpp 是后端入口和接口控制层，主要负责：
 // 1. 把领域对象转换为 JSON；2. 注册 Crow HTTP/WebSocket 路由；
@@ -14,6 +23,15 @@
 // Crow 使用多线程处理请求，而当前 Database 共享同一个 SQLite 连接。
 // 所有数据库访问通过互斥锁串行化，避免并发读写同一连接产生竞争。
 static std::mutex dbMutex;
+static std::mutex sessionMutex;
+
+struct SessionInfo {
+    std::string username;
+    std::string role;
+    std::chrono::steady_clock::time_point expiresAt;
+};
+
+static std::unordered_map<std::string, SessionInfo> sessions;
 
 // 读取进程环境变量。API Key 不写入源码，降低密钥泄露风险。
 std::string getEnv(const std::string& name, const std::string& fallback = "") {
@@ -24,7 +42,7 @@ std::string getEnv(const std::string& name, const std::string& fallback = "") {
 // 为 HTTP 响应添加跨域头，允许前端开发服务器访问 C++ API。
 void addCors(crow::response& res) {
     res.add_header("Access-Control-Allow-Origin", "*");
-    res.add_header("Access-Control-Allow-Headers", "Content-Type");
+    res.add_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.add_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
 }
 
@@ -77,15 +95,83 @@ std::string jsonEscape(const std::string& s) {
     return oss.str();
 }
 
-// 组合时间戳和随机数生成演示用调用记录编号。
-std::string makeRecordId() {
-    return "rec-" + std::to_string(static_cast<long long>(std::time(nullptr))) + "-" + std::to_string(std::rand() % 100000);
+// 使用高质量随机数生成低碰撞标识，避免同一秒创建同名对象时主键冲突。
+std::string makeId(const std::string& prefix) {
+    static std::mutex randomMutex;
+    static std::mt19937_64 generator(std::random_device{}());
+    std::lock_guard<std::mutex> lock(randomMutex);
+    std::ostringstream value;
+    value << prefix << '-' << std::hex << std::setfill('0')
+          << std::setw(16) << generator() << std::setw(16) << generator();
+    return value.str();
+}
+
+std::string createSession(const std::string& username, const std::string& role) {
+    const std::string token = makeId("session");
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    sessions[token] = {username, role, std::chrono::steady_clock::now() + std::chrono::hours(12)};
+    return token;
+}
+
+std::optional<SessionInfo> findSession(const crow::request& request) {
+    const std::string authorization = request.get_header_value("Authorization");
+    const std::string prefix = "Bearer ";
+    if (authorization.rfind(prefix, 0) != 0) return std::nullopt;
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    auto found = sessions.find(authorization.substr(prefix.size()));
+    if (found == sessions.end()) return std::nullopt;
+    if (found->second.expiresAt <= std::chrono::steady_clock::now()) {
+        sessions.erase(found);
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+std::optional<SessionInfo> findSessionToken(const std::string& token) {
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    auto found = sessions.find(token);
+    if (found == sessions.end()) return std::nullopt;
+    if (found->second.expiresAt <= std::chrono::steady_clock::now()) {
+        sessions.erase(found);
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+bool removeSession(const crow::request& request) {
+    const std::string authorization = request.get_header_value("Authorization");
+    const std::string prefix = "Bearer ";
+    if (authorization.rfind(prefix, 0) != 0) return false;
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    return sessions.erase(authorization.substr(prefix.size())) > 0;
+}
+
+crow::response errorResponse(int status, const std::string& message) {
+    crow::json::wvalue body;
+    body["error"] = message;
+    crow::response response{status, body};
+    addCors(response);
+    return response;
+}
+
+std::string databasePath() {
+    const std::string configured = getEnv("GATEWAY_DB_PATH");
+    if (!configured.empty()) return std::filesystem::absolute(configured).string();
+#ifdef _WIN32
+    char executable[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, executable, MAX_PATH);
+    std::filesystem::path directory = std::filesystem::path(executable).parent_path();
+    if (directory.filename() == "build") directory = directory.parent_path();
+    return (directory / "gateway.db").string();
+#else
+    return (std::filesystem::current_path() / "gateway.db").string();
+#endif
 }
 
 // 根据用户、模型、问题和回答统一构造调用记录，并计算 token 与费用。
 CallRecord buildRecord(const User& user, const Model& model, const std::string& prompt, const std::string& answer) {
     CallRecord r;
-    r.id = makeRecordId();
+    r.id = makeId("rec");
     r.time = nowText();
     r.username = user.username;
     r.modelId = model.id;
@@ -202,24 +288,30 @@ void processDeepSeekStream(
     }
 
     // curl 使用临时 JSON 文件作为请求体；文件名加入随机数以减少并发冲突。
-    std::string payloadPath = "deepseek_payload_" + std::to_string(std::time(nullptr)) +
-                              "_" + std::to_string(std::rand() % 100000) + ".json";
+    std::string payloadPath = makeId("deepseek-payload") + ".json";
+    std::string configPath = makeId("deepseek-config") + ".txt";
     {
         std::ofstream payload(payloadPath);
         payload << "{\"model\":\"" << getEnv("DEEPSEEK_MODEL", "deepseek-chat")
                 << "\",\"messages\":[{\"role\":\"system\",\"content\":\"你是 DeepSeek 模型。只回答当前问题，不使用历史上下文。\"},{\"role\":\"user\",\"content\":\""
                 << jsonEscape(prompt) << "\"}],\"temperature\":0.5,\"max_tokens\":1200,\"stream\":true}";
     }
+    {
+        std::ofstream config(configPath);
+        config << "header = \"Content-Type: application/json\"\n"
+               << "header = \"Authorization: Bearer " << apiKey << "\"\n"
+               << "data-binary = \"@" << payloadPath << "\"\n"
+               << "url = \"https://api.deepseek.com/v1/chat/completions\"\n";
+    }
 
     // -N 禁用 curl 输出缓冲；--ssl-revoke-best-effort 兼容 Windows Schannel
     // 无法访问证书吊销服务器的情况；2>&1 让网络错误也能被程序读取。
     std::string command = "curl.exe -N -sS --ssl-revoke-best-effort --connect-timeout 15 --max-time 120 "
-                          "-H \"Content-Type: application/json\" -H \"Authorization: Bearer " + apiKey +
-                          "\" --data-binary @\"" + payloadPath +
-                          "\" https://api.deepseek.com/v1/chat/completions 2>&1";
+                          "--config \"" + configPath + "\" 2>&1";
     FILE* pipe = _popen(command.c_str(), "r");
     if (!pipe) {
         std::remove(payloadPath.c_str());
+        std::remove(configPath.c_str());
         fail("无法启动 curl.exe");
         return;
     }
@@ -248,6 +340,7 @@ void processDeepSeekStream(
     // 等待 curl 退出并删除临时请求文件。
     int curlExitCode = _pclose(pipe);
     std::remove(payloadPath.c_str());
+    std::remove(configPath.c_str());
 
     // 没有正文时依次返回：DeepSeek 标准错误、curl 输出或退出码。
     if (answer.empty()) {
@@ -283,7 +376,9 @@ void processDeepSeekStream(
 // 创建数据库和 Crow 应用，注册全部 API 后启动服务器。
 int runServer() {
     std::cerr << "Opening SQLite database...\n";
-    Database database("gateway.db");
+    const std::string dbPath = databasePath();
+    std::cerr << "Database path: " << dbPath << "\n";
+    Database database(dbPath);
     std::cerr << "SQLite ready. Creating Crow app...\n";
     crow::SimpleApp app;
 
@@ -321,17 +416,36 @@ int runServer() {
         }
         if (!ok) { x["error"] = "账号、密码或角色不匹配"; crow::response res{401, x}; addCors(res); return res; }
         x["username"] = username; x["role"] = role;
+        x["token"] = createSession(username, role);
+        crow::response res{x}; addCors(res); return res;
+    });
+
+    CROW_ROUTE(app, "/api/auth/logout").methods(crow::HTTPMethod::Post)([](const crow::request& req) {
+        removeSession(req);
+        crow::json::wvalue x;
+        x["ok"] = true;
         crow::response res{x}; addCors(res); return res;
     });
 
     // 前端初始化接口：一次返回模型、用户和调用记录三类数据。
     // React 管理员端与用户端都以此为同一数据源，保证界面统计一致。
-    CROW_ROUTE(app, "/api/bootstrap")([&]() {
+    CROW_ROUTE(app, "/api/bootstrap")([&](const crow::request& req) {
+        auto session = findSession(req);
+        if (!session) return errorResponse(401, "登录已失效，请重新登录");
         std::lock_guard<std::mutex> lock(dbMutex);
         crow::json::wvalue x;
+        x["models"] = crow::json::wvalue::list({});
+        x["users"] = crow::json::wvalue::list({});
+        x["records"] = crow::json::wvalue::list({});
         int i = 0; for (auto& m : database.models()) x["models"][i++] = modelJson(m);
-        i = 0; for (auto& u : database.users()) x["users"][i++] = userJson(u);
-        i = 0; for (auto& r : database.records()) x["records"][i++] = recordJson(r);
+        i = 0;
+        for (auto& u : database.users()) {
+            if (session->role == "admin" || u.username == session->username) x["users"][i++] = userJson(u);
+        }
+        i = 0;
+        for (auto& r : database.records()) {
+            if (session->role == "admin" || r.username == session->username) x["records"][i++] = recordJson(r);
+        }
         crow::response res{x}; addCors(res); return res;
     });
 
@@ -342,6 +456,8 @@ int runServer() {
         crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         std::string username = body["username"].s();
+        auto session = findSession(req);
+        if (!session || session->role != "user" || session->username != username) return errorResponse(403, "无权代替该用户调用模型");
         std::string prompt = body["prompt"].s();
         if (prompt.empty()) { x["error"] = "问题内容不能为空"; crow::response res{400, x}; addCors(res); return res; }
         std::lock_guard<std::mutex> lock(dbMutex);
@@ -359,22 +475,28 @@ int runServer() {
 
     // 新增模型接口：校验必填字段、非负价格和 0-100 优先级。
     CROW_ROUTE(app, "/api/models").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         Model m; m.name = body["name"].s(); m.provider = body["provider"].s(); m.type = body["type"].s();
-        m.id = m.name + "-" + std::to_string(std::time(nullptr)); m.inputPrice = body["inputPrice"].d();
+        m.id = makeId("model"); m.inputPrice = body["inputPrice"].d();
         m.outputPrice = body["outputPrice"].d(); m.priority = body["priority"].i();
         if (m.name.empty() || m.provider.empty() || m.type.empty() || m.inputPrice < 0 || m.outputPrice < 0 ||
             m.priority < 0 || m.priority > 100) {
             x["error"] = "模型信息不合法";
             crow::response res{400, x}; addCors(res); return res;
         }
-        { std::lock_guard<std::mutex> lock(dbMutex); database.addModel(m); }
+        bool inserted;
+        { std::lock_guard<std::mutex> lock(dbMutex); inserted = database.addModel(m); }
+        if (!inserted) { x["error"] = "模型写入失败"; crow::response res{409, x}; addCors(res); return res; }
         x["ok"] = true; crow::response res{x}; addCors(res); return res;
     });
 
     // 修改指定模型的输入/输出 token 单价。
     CROW_ROUTE(app, "/api/models/<string>/price").methods(crow::HTTPMethod::Post)([&](const crow::request& req, std::string id) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         double inputPrice = body["inputPrice"].d();
@@ -390,7 +512,9 @@ int runServer() {
     });
 
     // 切换模型启用/停用状态。
-    CROW_ROUTE(app, "/api/models/<string>/toggle").methods(crow::HTTPMethod::Post)([&](std::string id) {
+    CROW_ROUTE(app, "/api/models/<string>/toggle").methods(crow::HTTPMethod::Post)([&](const crow::request& req, std::string id) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         crow::json::wvalue x;
         {
             std::lock_guard<std::mutex> lock(dbMutex);
@@ -402,7 +526,9 @@ int runServer() {
     });
 
     // 删除模型；Database 会同时清空受影响用户的默认模型。
-    CROW_ROUTE(app, "/api/models/<string>").methods(crow::HTTPMethod::Delete)([&](std::string id) {
+    CROW_ROUTE(app, "/api/models/<string>").methods(crow::HTTPMethod::Delete)([&](const crow::request& req, std::string id) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         crow::json::wvalue x;
         {
             std::lock_guard<std::mutex> lock(dbMutex);
@@ -415,6 +541,8 @@ int runServer() {
 
     // 新增普通用户：检查账号、密码、等级、余额和默认模型。
     CROW_ROUTE(app, "/api/users").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         User u; u.username = body["username"].s(); u.password = body["password"].s(); u.level = body["level"].s();
@@ -438,7 +566,9 @@ int runServer() {
     });
 
     // 删除指定普通用户。
-    CROW_ROUTE(app, "/api/users/<string>").methods(crow::HTTPMethod::Delete)([&](std::string username) {
+    CROW_ROUTE(app, "/api/users/<string>").methods(crow::HTTPMethod::Delete)([&](const crow::request& req, std::string username) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         crow::json::wvalue x;
         {
             std::lock_guard<std::mutex> lock(dbMutex);
@@ -451,6 +581,8 @@ int runServer() {
 
     // 修改用户等级，只接受白名单中的三种等级。
     CROW_ROUTE(app, "/api/users/<string>/level").methods(crow::HTTPMethod::Post)([&](const crow::request& req, std::string username) {
+        auto session = findSession(req);
+        if (!session || session->role != "admin") return errorResponse(403, "需要管理员权限");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         std::string level = body["level"].s();
@@ -466,6 +598,8 @@ int runServer() {
 
     // 模拟充值接口，充值金额必须大于 0。
     CROW_ROUTE(app, "/api/users/<string>/recharge").methods(crow::HTTPMethod::Post)([&](const crow::request& req, std::string username) {
+        auto session = findSession(req);
+        if (!session || (session->role != "admin" && session->username != username)) return errorResponse(403, "无权为该用户充值");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         double amount = body["amount"].d();
@@ -481,6 +615,8 @@ int runServer() {
 
     // 设置默认模型，用户只能选择存在且处于 enabled 状态的模型。
     CROW_ROUTE(app, "/api/users/<string>/default-model").methods(crow::HTTPMethod::Post)([&](const crow::request& req, std::string username) {
+        auto session = findSession(req);
+        if (!session || (session->role != "admin" && session->username != username)) return errorResponse(403, "无权修改该用户默认模型");
         auto body = crow::json::load(req.body); crow::json::wvalue x;
         if (!body) { x["error"] = "invalid json"; crow::response res{400, x}; addCors(res); return res; }
         std::string modelId = body["modelId"].s();
@@ -504,6 +640,10 @@ int runServer() {
         res.add_header("Content-Type", "text/event-stream; charset=utf-8");
         auto body = crow::json::load(req.body);
         if (!body) { writeSse(res, "error", "{\"error\":\"invalid json\"}"); res.end(); return; }
+        auto session = findSession(req);
+        if (!session || session->role != "user" || session->username != body["username"].s()) {
+            writeSse(res, "error", "{\"error\":\"无权代替该用户调用模型\"}"); res.end(); return;
+        }
         processDeepSeekStream(database, body["username"].s(), body["prompt"].s(),
             [&](const std::string& event, const std::string& data) {
                 writeSse(res, event, data);
@@ -522,6 +662,11 @@ int runServer() {
           auto body = crow::json::load(message);
           if (!body) {
               connection.send_text("{\"event\":\"error\",\"data\":{\"error\":\"invalid json\"}}");
+              return;
+          }
+          auto session = findSessionToken(body["token"].s());
+          if (!session || session->role != "user" || session->username != body["username"].s()) {
+              connection.send_text("{\"event\":\"error\",\"data\":{\"error\":\"登录已失效或无权调用\"}}");
               return;
           }
           // StreamEmitter 在这里被实现为 WebSocket 文本消息发送器。

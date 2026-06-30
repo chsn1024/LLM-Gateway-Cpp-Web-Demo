@@ -18,6 +18,32 @@ export default function UserManagement() {
   const [draft, setDraft] = useState({ username: '', password: '123456', level: '普通用户' as NormalUser['level'], balance: 100, defaultModelId: models.find((m) => m.status === 'enabled')?.id ?? '' });
   const [error, setError] = useState('');
 
+  const recharge = async (username: string) => {
+    const raw = window.prompt('充值金额', '50');
+    if (raw === null) return;
+    const amount = Number(raw);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError('充值金额必须大于 0');
+      return;
+    }
+    try {
+      await rechargeUser(username, amount);
+      setError(`${username} 充值成功`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '充值失败');
+    }
+  };
+
+  const removeUser = async (username: string) => {
+    if (!window.confirm(`确认删除用户 ${username}？历史调用记录将保留。`)) return;
+    try {
+      await deleteUser(username);
+      setError('用户已删除');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '删除用户失败');
+    }
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!draft.username.trim() || !draft.password.trim() || !draft.defaultModelId || draft.balance < 0) {
@@ -44,6 +70,7 @@ export default function UserManagement() {
       </div>
 
       <section className="panel overflow-hidden p-5">
+        {error && <div className="mb-4 rounded-md border border-cyan-300/25 bg-cyan-400/10 px-3 py-2 text-sm text-cyan-100">{error}</div>}
         <div className="overflow-x-auto">
           <table className="w-full min-w-[920px] text-left text-sm">
             <thead className="text-xs uppercase tracking-[0.16em] text-slate-500">
@@ -64,18 +91,18 @@ export default function UserManagement() {
                   <tr key={user.username} className="border-b border-white/5 text-slate-300">
                     <td className="py-3 font-medium text-slate-100">{user.username}</td>
                     <td>
-                      <select className="field max-w-32" value={user.level} onChange={(event) => updateUserLevel(user.username, event.target.value as NormalUser['level'])}>
+                      <select className="field max-w-32" value={user.level} onChange={(event) => void updateUserLevel(user.username, event.target.value as NormalUser['level']).catch((reason) => setError(reason instanceof Error ? reason.message : '等级修改失败'))}>
                         {levels.map((level) => <option key={level}>{level}</option>)}
                       </select>
                     </td>
-                    <td>{money(user.balance, 2)}</td>
+                    <td>{money(user.balance, 6)}</td>
                     <td>{model?.name ?? '未设置'}</td>
                     <td>{user.callCount}</td>
                     <td className="font-medium text-cyan-100">{money(user.totalCost, 6)}</td>
                     <td>
                       <div className="flex justify-end gap-2">
-                        <button className="btn-secondary px-3" onClick={() => rechargeUser(user.username, Number(prompt('充值金额', '50') || 0))}>充值</button>
-                        <button className="btn-danger" onClick={() => deleteUser(user.username)}><Trash2 className="h-4 w-4" /></button>
+                        <button className="btn-secondary px-3" onClick={() => void recharge(user.username)}>充值</button>
+                        <button className="btn-danger" onClick={() => void removeUser(user.username)}><Trash2 className="h-4 w-4" /></button>
                       </div>
                     </td>
                   </tr>
