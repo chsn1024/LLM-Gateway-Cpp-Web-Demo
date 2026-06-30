@@ -1,0 +1,19 @@
+# Frontend dependencies and build output
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
+frontend/*.log
+
+# C++ build output and runtime data
+backend/build/
+backend/gateway.db
+backend/*.log
+backend/deepseek_payload_*.json
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
