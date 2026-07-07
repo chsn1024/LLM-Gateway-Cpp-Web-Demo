@@ -39,6 +39,14 @@ std::string getEnv(const std::string& name, const std::string& fallback = "") {
     return value ? value : fallback;
 }
 
+std::string adminUsername() {
+    return getEnv("GATEWAY_ADMIN_USERNAME", "admin");
+}
+
+std::string adminPassword() {
+    return getEnv("GATEWAY_ADMIN_PASSWORD", "123456");
+}
+
 // 为 HTTP 响应添加跨域头，允许前端开发服务器访问 C++ API。
 void addCors(crow::response& res) {
     res.add_header("Access-Control-Allow-Origin", "*");
@@ -399,7 +407,7 @@ int runServer() {
         return res;
     });
 
-    // 登录接口：管理员使用固定演示账号，普通用户到 SQLite 验证。
+    // 登录接口：管理员账号从环境变量读取，普通用户到 SQLite 验证。
     CROW_ROUTE(app, "/api/auth/login").methods(crow::HTTPMethod::Post)([&](const crow::request& req) {
         auto body = crow::json::load(req.body);
         crow::json::wvalue x;
@@ -408,7 +416,7 @@ int runServer() {
         std::string password = body["password"].s();
         std::string role = body["role"].s();
         bool ok = false;
-        if (role == "admin") ok = username == "admin" && password == "123456";
+        if (role == "admin") ok = username == adminUsername() && password == adminPassword();
         else if (role == "user") {
             // 普通用户认证会访问共享数据库，因此需要加锁。
             std::lock_guard<std::mutex> lock(dbMutex);

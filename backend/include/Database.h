@@ -3,8 +3,12 @@
 #include "Domain.h"
 #include <sqlite3.h>
 #include <functional>
+#include <iomanip>
+#include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <sstream>
 #include <vector>
 
 // Database 封装 SQLite C API，是后端的数据访问层。
@@ -24,6 +28,55 @@ private:
             sqlite3_free(error);
             throw std::runtime_error(message);
         }
+    }
+
+    std::string randomSalt() {
+        static std::mutex randomMutex;
+        static std::mt19937_64 generator(std::random_device{}());
+        std::lock_guard<std::mutex> lock(randomMutex);
+        std::ostringstream value;
+        value << std::hex << std::setfill('0') << std::setw(16) << generator();
+        return value.str();
+    }
+
+    unsigned long long stableHash(const std::string& text) {
+        unsigned long long hash = 1469598103934665603ull;
+        for (unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+
+    std::string hashPassword(const std::string& password, const std::string& salt) {
+        unsigned long long hash = stableHash(salt + ":" + password);
+        for (int i = 0; i < 12000; ++i) {
+            hash = stableHash(std::to_string(hash) + ":" + salt + ":" + password);
+        }
+        std::ostringstream value;
+        value << "gateway-hash-v1$" << salt << "$" << std::hex << std::setfill('0') << std::setw(16) << hash;
+        return value.str();
+    }
+
+    std::string hashPassword(const std::string& password) {
+        return hashPassword(password, randomSalt());
+    }
+
+    bool verifyPassword(const std::string& password, const std::string& stored) {
+        std::string prefix = "gateway-hash-v1$";
+        if (stored.rfind(prefix, 0) != 0) {
+            prefix = "demo-hash-v1$";
+        }
+        if (stored.rfind(prefix, 0) != 0) return password == stored;
+        const size_t saltStart = prefix.size();
+        const size_t saltEnd = stored.find('$', saltStart);
+        if (saltEnd == std::string::npos) return false;
+        const std::string salt = stored.substr(saltStart, saltEnd - saltStart);
+        return hashPassword(password, salt) == stored;
+    }
+
+    bool passwordNeedsUpgrade(const std::string& stored) {
+        return stored.rfind("gateway-hash-v1$", 0) != 0;
     }
 
     void executePrepared(const std::string& sql, const std::function<void(sqlite3_stmt*)>& bind) {
@@ -50,6 +103,17 @@ private:
             try { exec("ROLLBACK;"); } catch (...) {}
             throw;
         }
+    }
+
+    void insertSeedUser(const std::string& username, const std::string& password, const std::string& level, double balance, const std::string& defaultModelId) {
+        executePrepared("INSERT INTO users VALUES(?,?,?,?,?,0,0);", [&](sqlite3_stmt* stmt) {
+            sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+            const std::string passwordHash = hashPassword(password);
+            sqlite3_bind_text(stmt, 2, passwordHash.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 3, level.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_double(stmt, 4, balance);
+            sqlite3_bind_text(stmt, 5, defaultModelId.c_str(), -1, SQLITE_TRANSIENT);
+        });
     }
 
 public:
@@ -93,10 +157,9 @@ public:
              "('qwen','Qwen','Alibaba','文本模型',0.000001,0.000002,'enabled',90,0),"
              "('deepseek','DeepSeek','DeepSeek','代码模型',0.000001,0.000003,'enabled',95,0),"
              "('kimi','Kimi','Moonshot','文本模型',0.000001,0.000002,'enabled',85,0);");
-        exec("INSERT INTO users VALUES"
-             "('zhangsan','123456','普通用户',100.0,'qwen',0,0.0),"
-             "('lisi','123456','VIP用户',100.0,'deepseek',0,0.0),"
-             "('wangwu','123456','企业用户',300.0,'kimi',0,0.0);");
+        insertSeedUser("zhangsan", "123456", "普通用户", 100.0, "qwen");
+        insertSeedUser("lisi", "123456", "VIP用户", 100.0, "deepseek");
+        insertSeedUser("wangwu", "123456", "企业用户", 300.0, "kimi");
     }
 
     // 查询全部模型，并把每一行转换为 Model 对象。
@@ -168,15 +231,29 @@ public:
         return rows;
     }
 
-    // 使用预处理语句验证用户名和密码。
-    // ? 占位符配合 bind 可避免手工拼接引起的 SQL 注入和转义问题。
+    // 使用预处理语句按用户名读取密码哈希，再在应用层验证密码。
+    // 旧数据库里的明文密码首次登录成功后会自动升级为哈希。
     bool authenticateUser(const std::string& username, const std::string& password) {
         sqlite3_stmt* stmt{};
-        sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM users WHERE username=? AND password=?;", -1, &stmt, nullptr);
+        sqlite3_prepare_v2(db, "SELECT password FROM users WHERE username=?;", -1, &stmt, nullptr);
         sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, password.c_str(), -1, SQLITE_TRANSIENT);
-        bool ok = sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) > 0;
+        std::string stored;
+        bool found = false;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char* value = sqlite3_column_text(stmt, 0);
+            stored = value ? reinterpret_cast<const char*>(value) : "";
+            found = true;
+        }
         sqlite3_finalize(stmt);
+        if (!found) return false;
+        bool ok = verifyPassword(password, stored);
+        if (ok && passwordNeedsUpgrade(stored)) {
+            const std::string upgraded = hashPassword(password);
+            executePrepared("UPDATE users SET password=? WHERE username=?;", [&](sqlite3_stmt* update) {
+                sqlite3_bind_text(update, 1, upgraded.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(update, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+            });
+        }
         return ok;
     }
 
@@ -281,7 +358,8 @@ public:
         try {
             executePrepared("INSERT INTO users VALUES(?,?,?,?,?,0,0);", [&](sqlite3_stmt* stmt) {
                 sqlite3_bind_text(stmt, 1, u.username.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(stmt, 2, u.password.c_str(), -1, SQLITE_TRANSIENT);
+                const std::string passwordHash = hashPassword(u.password);
+                sqlite3_bind_text(stmt, 2, passwordHash.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(stmt, 3, u.level.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_double(stmt, 4, u.balance);
                 sqlite3_bind_text(stmt, 5, u.defaultModelId.c_str(), -1, SQLITE_TRANSIENT);

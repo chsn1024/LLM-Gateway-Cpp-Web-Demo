@@ -7,6 +7,8 @@ $database = Join-Path $backend 'smoke-test.db'
 $stdout = Join-Path $backend 'smoke-test.out.log'
 $stderr = Join-Path $backend 'smoke-test.err.log'
 $oldDatabasePath = $env:GATEWAY_DB_PATH
+$oldAdminUsername = $env:GATEWAY_ADMIN_USERNAME
+$oldAdminPassword = $env:GATEWAY_ADMIN_PASSWORD
 
 function Assert-True($condition, $message) {
     if (-not $condition) { throw "FAILED: $message" }
@@ -30,6 +32,8 @@ function Invoke-Api($path, $method = 'GET', $body = $null, $token = $null) {
 
 Remove-Item -LiteralPath $database, $stdout, $stderr -Force -ErrorAction SilentlyContinue
 $env:GATEWAY_DB_PATH = $database
+$env:GATEWAY_ADMIN_USERNAME = 'rootadmin'
+$env:GATEWAY_ADMIN_PASSWORD = 'secret-pass'
 $process = Start-Process -FilePath $executable -WorkingDirectory $backend `
     -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
     -WindowStyle Hidden -PassThru
@@ -54,19 +58,67 @@ try {
         Assert-True ([int]$_.Exception.Response.StatusCode -eq 401) 'bootstrap should return 401'
     }
 
+    try {
+        Invoke-Api '/api/auth/login' 'POST' @{
+            username = 'admin'; password = '123456'; role = 'admin'
+        } | Out-Null
+        throw 'FAILED: default admin credentials worked after custom admin config'
+    } catch {
+        if ($_.Exception.Message -like 'FAILED:*') { throw }
+        Assert-True ([int]$_.Exception.Response.StatusCode -eq 401) 'default admin credentials should return 401'
+    }
+
     $admin = Invoke-Api '/api/auth/login' 'POST' @{
-        username = 'admin'; password = '123456'; role = 'admin'
+        username = 'rootadmin'; password = 'secret-pass'; role = 'admin'
     }
     Assert-True (-not [string]::IsNullOrWhiteSpace($admin.token)) 'admin login did not return a token'
 
     $adminData = Invoke-Api '/api/bootstrap' 'GET' $null $admin.token
     Assert-True ($adminData.users.Count -eq 3) 'admin should see all seeded users'
 
+    try {
+        Invoke-Api '/api/auth/login' 'POST' @{
+            username = 'zhangsan'; password = 'wrong-password'; role = 'user'
+        } | Out-Null
+        throw 'FAILED: wrong user password was accepted'
+    } catch {
+        if ($_.Exception.Message -like 'FAILED:*') { throw }
+        Assert-True ([int]$_.Exception.Response.StatusCode -eq 401) 'wrong user password should return 401'
+    }
+
     $user = Invoke-Api '/api/auth/login' 'POST' @{
         username = 'zhangsan'; password = '123456'; role = 'user'
     }
     $userData = Invoke-Api '/api/bootstrap' 'GET' $null $user.token
     Assert-True ($userData.users.Count -eq 1) 'normal user should only receive their own profile'
+
+    try {
+        Invoke-Api '/api/users' 'POST' @{
+            username = 'badlevel'; password = '123456'; level = '超级用户'
+            balance = 10; defaultModelId = 'qwen'
+        } $admin.token | Out-Null
+        throw 'FAILED: invalid user level was accepted'
+    } catch {
+        if ($_.Exception.Message -like 'FAILED:*') { throw }
+        Assert-True ([int]$_.Exception.Response.StatusCode -eq 400) 'invalid user level should return 400'
+    }
+
+    try {
+        Invoke-Api '/api/users/zhangsan/recharge' 'POST' @{ amount = -1 } $user.token | Out-Null
+        throw 'FAILED: negative recharge was accepted'
+    } catch {
+        if ($_.Exception.Message -like 'FAILED:*') { throw }
+        Assert-True ([int]$_.Exception.Response.StatusCode -eq 400) 'negative recharge should return 400'
+    }
+
+    Invoke-Api '/api/models/kimi/toggle' 'POST' $null $admin.token | Out-Null
+    try {
+        Invoke-Api '/api/users/zhangsan/default-model' 'POST' @{ modelId = 'kimi' } $user.token | Out-Null
+        throw 'FAILED: disabled model was accepted as a default model'
+    } catch {
+        if ($_.Exception.Message -like 'FAILED:*') { throw }
+        Assert-True ([int]$_.Exception.Response.StatusCode -eq 400) 'disabled default model should return 400'
+    }
 
     try {
         Invoke-Api '/api/models' 'POST' @{
@@ -96,4 +148,6 @@ finally {
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $database, $stdout, $stderr -Force -ErrorAction SilentlyContinue
     $env:GATEWAY_DB_PATH = $oldDatabasePath
+    $env:GATEWAY_ADMIN_USERNAME = $oldAdminUsername
+    $env:GATEWAY_ADMIN_PASSWORD = $oldAdminPassword
 }

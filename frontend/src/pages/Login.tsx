@@ -14,7 +14,7 @@ export default function Login() {
 
   if (session) return <Navigate to={session.role === 'admin' ? '/admin' : '/user'} replace />;
 
-  const fillDemo = (nextRole: 'admin' | 'user', nextUser: string) => {
+  const fillDefaultAccount = (nextRole: 'admin' | 'user', nextUser: string) => {
     setRole(nextRole);
     setUsername(nextUser);
     setPassword('123456');
@@ -37,13 +37,13 @@ export default function Login() {
         <section>
           <div className="inline-flex items-center gap-2 rounded-full border border-cyan-300/20 bg-cyan-300/8 px-3 py-1 text-xs font-medium text-cyan-100">
             <Sparkles className="h-3.5 w-3.5" />
-            AI Gateway SaaS Console
+            LLM Gateway Console
           </div>
           <h1 className="mt-7 max-w-3xl text-5xl font-semibold leading-tight text-white">
             大模型调用网关管理平台
           </h1>
           <p className="mt-5 max-w-2xl text-base leading-8 text-slate-400">
-            一个面向作品集展示的 React + TypeScript + C++ Crow Web Demo，模拟企业 AI 模型网关、调用计费、用户余额、模型状态和统计分析。
+            我用 React、TypeScript 和 C++ Crow 实现的网关管理系统，用来完成模型调用、计费扣费、用户余额、模型状态和统计分析等核心流程。
           </p>
           <div className="mt-8 grid max-w-3xl grid-cols-1 gap-4 sm:grid-cols-3">
             {[
@@ -75,7 +75,7 @@ export default function Login() {
               <button
                 key={item}
                 type="button"
-                onClick={() => fillDemo(item, item === 'admin' ? 'admin' : 'zhangsan')}
+                onClick={() => fillDefaultAccount(item, item === 'admin' ? 'admin' : 'zhangsan')}
                 className={`rounded-md px-4 py-2 text-sm font-semibold transition ${
                   role === item ? 'bg-cyan-300 text-slate-950' : 'text-slate-400 hover:bg-white/5 hover:text-slate-100'
                 }`}
@@ -113,9 +113,9 @@ export default function Login() {
               默认账号
             </div>
             <div className="grid gap-2 text-sm text-slate-400">
-              <button className="text-left hover:text-cyan-100" onClick={() => fillDemo('admin', 'admin')}>管理员：admin / 123456</button>
-              <button className="text-left hover:text-cyan-100" onClick={() => fillDemo('user', 'zhangsan')}>用户：zhangsan / 123456</button>
-              <button className="text-left hover:text-cyan-100" onClick={() => fillDemo('user', 'lisi')}>用户：lisi / 123456</button>
+              <button className="text-left hover:text-cyan-100" onClick={() => fillDefaultAccount('admin', 'admin')}>管理员：admin / 123456</button>
+              <button className="text-left hover:text-cyan-100" onClick={() => fillDefaultAccount('user', 'zhangsan')}>用户：zhangsan / 123456</button>
+              <button className="text-left hover:text-cyan-100" onClick={() => fillDefaultAccount('user', 'lisi')}>用户：lisi / 123456</button>
             </div>
           </div>
         </section>
